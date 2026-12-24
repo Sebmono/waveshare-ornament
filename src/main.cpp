@@ -1,18 +1,21 @@
 // Video ornament: loops the MJPEG clips in /videos on the microSD card. Tap to skip a clip.
+// With Wi-Fi configured, it also keeps /videos in step with a manifest on the network.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 
 #include "config.h"
+#include "console.h"
 #include "display.h"
 #include "pins.h"
 #include "player.h"
 #include "storage.h"
+#include "clipsync.h"
 #include "touch.h"
 
 namespace {
 
 const uint32_t kStatsIntervalMs = 5000;
-const uint32_t kRemountIntervalMs = 2000;
+const uint32_t kRetryIntervalMs = 2000;
 const uint32_t kBootScreenMs = 1500;
 const uint32_t kTouchPollMs = 25;
 // Static text on an AMOLED should be dim.
@@ -20,15 +23,22 @@ const uint8_t kStatusBrightness = 90;
 // This many clips failing in a row means the card is gone or unreadable, not one bad file.
 const int kMaxConsecutiveFailures = 3;
 
+enum class State {
+  NoCard,  // waiting for a card that mounts
+  NoClips, // card mounted, nothing in /videos yet (a sync may be filling it)
+  Playing,
+};
+
+State state = State::NoCard;
 Config settings;
 storage::Playlist playlist;
 size_t clipIndex = 0;
 int consecutiveFailures = 0;
-bool playing = false;
+bool statsEnabled = true;
 uint32_t lastStatsMs = 0;
-uint32_t lastMountAttemptMs = 0;
+uint32_t lastRetryMs = 0;
 uint32_t lastTouchPollMs = 0;
-bool cardMissingShown = false;
+State shownStatus = State::Playing; // which waiting screen is up, to avoid redrawing it
 
 void printCentered(Arduino_GFX *gfx, const char *text, int16_t y, uint8_t size) {
   gfx->setTextSize(size);
@@ -39,7 +49,7 @@ void printCentered(Arduino_GFX *gfx, const char *text, int16_t y, uint8_t size) 
   gfx->print(text);
 }
 
-// A text screen with the ring from the bring-up test pattern, so a wrong panel offset shows.
+// A text screen with a ring on the outermost pixels, so a wrong panel offset shows.
 void showStatus(const char *headline, const char *detail) {
   Arduino_GFX *gfx = display::gfx();
   display::setBrightness(kStatusBrightness);
@@ -58,6 +68,15 @@ void showStatus(const char *headline, const char *detail) {
   printCentered(gfx, chips, 320, 2);
 }
 
+void loadConfig() {
+  String error;
+  settings = Config();
+  if (!config::load(settings, error)) {
+    Serial.println(error);
+  }
+  clipsync::configure(settings);
+}
+
 void startClip(size_t index) {
   char path[300];
   playlist.path(index, path, sizeof(path));
@@ -65,15 +84,43 @@ void startClip(size_t index) {
   if (fps == 0) {
     fps = settings.defaultFps;
   }
-  Serial.printf("play [%u/%u] %s @ %u fps\n", (unsigned)(index + 1), (unsigned)playlist.size(),
-                playlist.name(index), fps);
-  player::play(path, fps);
+  Serial.printf("play [%u/%u] %s @ %u fps, %u loops\n", (unsigned)(index + 1),
+                (unsigned)playlist.size(), playlist.name(index), fps, settings.loopsPerClip);
+  player::play(path, fps, settings.loopsPerClip);
+}
+
+void orderPlaylist() {
+  if (settings.shuffle) {
+    playlist.shuffle();
+  } else {
+    playlist.sortByName();
+  }
+}
+
+// Rescans /videos and starts from the top. Returns false when there are no clips.
+bool restartPlaylist(bool showBootScreen) {
+  uint32_t scanStart = millis();
+  size_t count = playlist.scan();
+  Serial.printf("sd: %u clips, scan took %lu ms\n", (unsigned)count,
+                (unsigned long)(millis() - scanStart));
+  if (count == 0) {
+    return false;
+  }
+  orderPlaylist();
+  if (showBootScreen) {
+    char detail[40];
+    snprintf(detail, sizeof(detail), "%u clip%s", (unsigned)count, count == 1 ? "" : "s");
+    showStatus("Ornament", detail);
+    delay(kBootScreenMs);
+  }
+  display::setBrightness(settings.brightness);
+  clipIndex = 0;
+  consecutiveFailures = 0;
+  startClip(clipIndex);
+  return true;
 }
 
 void nextClip() {
-  if (playlist.size() == 0) {
-    return;
-  }
   clipIndex++;
   if (clipIndex >= playlist.size()) {
     clipIndex = 0;
@@ -89,53 +136,37 @@ void nextClip() {
   startClip(clipIndex);
 }
 
-// Mounts the card, loads the config, and starts the first clip. Returns false when there is
-// nothing to play yet.
-bool startPlayback() {
+void enter(State next) {
+  state = next;
+  lastRetryMs = millis();
+  if (next == shownStatus) {
+    return;
+  }
+  shownStatus = next;
+  if (next == State::NoCard) {
+    Serial.println("sd: no card, retrying every 2 s");
+    showStatus("No SD card", "insert a card with /videos");
+  } else if (next == State::NoClips) {
+    Serial.println("sd: no clips in /videos yet");
+    showStatus("No clips yet", "waiting for a sync");
+  }
+}
+
+// Mounts the card and gets to whichever state fits what is on it.
+void bringUp(bool showBootScreen) {
   if (!storage::mount()) {
-    if (!cardMissingShown) {
-      cardMissingShown = true;
-      Serial.println("sd: no card, retrying every 2 s");
-      showStatus("No SD card", "insert a card with /videos");
-    }
-    return false;
+    enter(State::NoCard);
+    return;
   }
-  cardMissingShown = false;
-  String configError;
-  settings = Config();
-  if (!config::load(settings, configError)) {
-    Serial.println(configError);
-  }
-
-  uint32_t scanStart = millis();
-  size_t count = playlist.scan();
-  uint32_t scanMs = millis() - scanStart;
-  // Free space is not reported here: FAT32 has to walk its whole allocation table to count it,
-  // which takes several seconds on a 32 GB card.
-  Serial.printf("sd: %llu MB card, %u clips, scan took %lu ms\n",
-                storage::cardBytes() / (1024ULL * 1024ULL), (unsigned)count,
-                (unsigned long)scanMs);
-  if (count == 0) {
-    showStatus("No clips", "put .mjpeg files in /videos");
-    storage::unmount();
-    return false;
-  }
-  if (settings.shuffle) {
-    playlist.shuffle();
+  Serial.printf("sd: %llu MB card\n", storage::cardBytes() / (1024ULL * 1024ULL));
+  loadConfig();
+  clipsync::recoverAfterBoot();
+  if (restartPlaylist(showBootScreen)) {
+    state = State::Playing;
+    shownStatus = State::Playing;
   } else {
-    playlist.sortByName();
+    enter(State::NoClips);
   }
-
-  char detail[40];
-  snprintf(detail, sizeof(detail), "%u clip%s", (unsigned)count, count == 1 ? "" : "s");
-  showStatus("Ornament", detail);
-  delay(kBootScreenMs);
-
-  display::setBrightness(settings.brightness);
-  clipIndex = 0;
-  consecutiveFailures = 0;
-  startClip(clipIndex);
-  return true;
 }
 
 void printStats() {
@@ -143,11 +174,31 @@ void printStats() {
   Serial.printf(
       "fps %.1f of %.0f, dropped %u | read %.1f ms, decode %.1f ms, push %.1f ms | jpeg %u KB | heap %u, psram %u\n",
       s.fps, s.targetFps, (unsigned)s.dropped, s.readMs, s.decodeMs, s.pushMs,
-      (unsigned)(s.frameBytes / 1024),
-      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+      (unsigned)(s.frameBytes / 1024), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
 
 } // namespace
+
+namespace console {
+
+void onConfigChanged() {
+  loadConfig();
+  if (state == State::Playing) {
+    display::setBrightness(settings.brightness);
+  }
+}
+
+void printAppStatus() {
+  const char *names[] = {"no SD card", "no clips", "playing"};
+  Serial.printf("state: %s, %u clips\n", names[(int)state], (unsigned)playlist.size());
+  if (state == State::Playing) {
+    Serial.printf("clip: %s\n", playlist.name(clipIndex));
+  }
+  Serial.printf("display: %s, touch: %s\n", display::driverName(),
+                touch::ids().chipHigh == 0x64 ? "FT6146" : "FT3168");
+}
+
+} // namespace console
 
 void setup() {
   Serial.begin(115200);
@@ -166,18 +217,35 @@ void setup() {
   if (!player::begin()) {
     Serial.println("player: out of memory");
     showStatus("Out of memory", "player buffers");
-    return;
+    while (true) {
+      delay(1000);
+    }
   }
-  playing = startPlayback();
-  lastMountAttemptMs = millis();
+  clipsync::begin();
+  bringUp(true);
   lastStatsMs = millis();
+  Serial.println("type help for commands");
 }
 
 void loop() {
-  if (!playing) {
-    if (millis() - lastMountAttemptMs > kRemountIntervalMs) {
-      lastMountAttemptMs = millis();
-      playing = startPlayback();
+  console::poll();
+
+  if (state == State::NoCard) {
+    if (millis() - lastRetryMs > kRetryIntervalMs) {
+      bringUp(true);
+    }
+    delay(20);
+    return;
+  }
+  if (state == State::NoClips) {
+    // A sync may be downloading the first clips; pick them up as they land.
+    if (millis() - lastRetryMs > kRetryIntervalMs) {
+      lastRetryMs = millis();
+      clipsync::commitPending();
+      if (restartPlaylist(false)) {
+        state = State::Playing;
+        shownStatus = State::Playing;
+      }
     }
     delay(20);
     return;
@@ -188,16 +256,21 @@ void loop() {
     consecutiveFailures = 0;
     break;
   case player::Result::Finished:
-    nextClip();
+    // Between clips no clip file is open, so this is where synced changes are applied.
+    if (clipsync::commitPending()) {
+      if (!restartPlaylist(false)) {
+        enter(State::NoClips);
+      }
+    } else {
+      nextClip();
+    }
     break;
   case player::Result::Failed:
     Serial.printf("clip failed: %s\n", playlist.name(clipIndex));
     if (++consecutiveFailures >= kMaxConsecutiveFailures) {
       Serial.println("sd: too many failures, remounting");
       storage::unmount();
-      playing = false;
-      lastMountAttemptMs = millis();
-      showStatus("SD card error", "retrying");
+      enter(State::NoCard);
       return;
     }
     nextClip();
@@ -215,7 +288,7 @@ void loop() {
     }
   }
 
-  if (millis() - lastStatsMs > kStatsIntervalMs) {
+  if (statsEnabled && millis() - lastStatsMs > kStatsIntervalMs) {
     lastStatsMs = millis();
     printStats();
   }

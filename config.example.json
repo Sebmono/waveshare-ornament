@@ -1,5 +1,17 @@
 {
   "brightness": 200,
   "default_fps": 15,
-  "shuffle": true
+  "shuffle": true,
+  "loops_per_clip": 10,
+  "wifi": [
+    {
+      "ssid": "your-2.4GHz-network",
+      "password": "your-password"
+    }
+  ],
+  "sync": {
+    "manifest_url": "http://your-mac.local:8765/manifest.json",
+    "interval_minutes": 60,
+    "max_storage_gb": 24
+  }
 }

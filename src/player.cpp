@@ -60,6 +60,7 @@ struct Frame {
 struct Command {
   char path[300];
   uint8_t fps;
+  uint8_t loops;
   uint32_t generation;
 };
 
@@ -185,6 +186,7 @@ bool sendFrame(const Frame &frame) {
 void readerTask(void *) {
   uint32_t generation = 0;
   uint8_t fps = 15;
+  uint8_t loopsLeft = 1;
   int fd = -1;
   bool active = false;
   bool eof = false;
@@ -218,6 +220,7 @@ void readerTask(void *) {
       }
       generation = next.generation;
       fps = next.fps;
+      loopsLeft = next.loops;
       slotLen = 0;
       scanPos = 0;
       foundLength = 0;
@@ -250,6 +253,15 @@ void readerTask(void *) {
       if (found == 0) {
         if (eof) {
           // Trailing bytes without an end marker are a truncated last frame; drop them.
+          if (index > 0 && loopsLeft > 1 && lseek(fd, 0, SEEK_SET) == 0) {
+            // Loop: rewind and keep the frame numbering going, so the repeat follows the
+            // last frame on schedule with no gap.
+            loopsLeft--;
+            eof = false;
+            slotLen = 0;
+            scanPos = 0;
+            continue;
+          }
           endClip(index == 0);
           continue;
         }
@@ -473,11 +485,12 @@ bool begin() {
          pdPASS;
 }
 
-void play(const char *path, uint8_t fps) {
+void play(const char *path, uint8_t fps, uint8_t loops) {
   fps = constrain(fps, 1, 60);
   xSemaphoreTake(commandMutex, portMAX_DELAY);
   strlcpy(command.path, path, sizeof(command.path));
   command.fps = fps;
+  command.loops = loops < 1 ? 1 : loops;
   command.generation = latestGeneration.load() + 1;
   latestGeneration.store(command.generation);
   xSemaphoreGive(commandMutex);

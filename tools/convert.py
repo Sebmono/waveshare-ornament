@@ -74,6 +74,7 @@ def probe(path):
         "width": stream.get("width"),
         "height": stream.get("height"),
         "hdr": stream.get("color_transfer") in HDR_TRANSFERS,
+        "hlg": stream.get("color_transfer") == "arib-std-b67",
         "duration": duration,
     }
 
@@ -83,14 +84,21 @@ def has_filter(name):
     return any(line.split()[1:2] == [name] for line in result.stdout.splitlines() if line.strip())
 
 
-def build_filter(size, fps, hdr, tonemap_available, mask):
+def build_filter(size, fps, info, tonemap_available, mask):
     steps = []
-    if hdr and tonemap_available:
+    if info["hdr"] and tonemap_available:
         # Phone HDR (HLG / PQ) looks washed out unless it is tone-mapped down to SDR.
         steps += [
             "zscale=t=linear:npl=100", "format=gbrpf32le", "zscale=p=bt709",
             "tonemap=tonemap=hable:desat=0", "zscale=t=bt709:m=bt709:r=pc",
         ]
+    elif info["hlg"]:
+        # Without zscale: HLG is built to be watchable as SDR, so keep its tone curve and only
+        # convert the wide BT.2020 colors to BT.709. That restores the saturation.
+        steps.append(
+            "colorspace=iprimaries=bt2020:ispace=bt2020ncl:itrc=bt2020-10:irange=tv"
+            ":all=bt709:format=yuv420p"
+        )
     steps += [
         "crop='min(iw,ih)':'min(iw,ih)'",
         f"scale={size}:{size}:flags=lanczos",
@@ -117,8 +125,8 @@ def convert(src, dst, args, tonemap_available):
     if info is None:
         print(f"  skip {src.name}: no video stream")
         return None
-    if info["hdr"] and not tonemap_available:
-        print(f"  note {src.name}: HDR source, but this ffmpeg lacks zscale; colors may look flat")
+    if info["hdr"] and not info["hlg"] and not tonemap_available:
+        print(f"  note {src.name}: PQ HDR source, but this ffmpeg lacks zscale; colors may look flat")
 
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if args.start > 0:
@@ -127,7 +135,7 @@ def convert(src, dst, args, tonemap_available):
     if args.max_seconds > 0:
         command += ["-t", f"{args.max_seconds}"]
     command += [
-        "-vf", build_filter(args.size, args.fps, info["hdr"], tonemap_available, not args.no_mask),
+        "-vf", build_filter(args.size, args.fps, info, tonemap_available, not args.no_mask),
         "-an", "-c:v", "mjpeg", "-q:v", str(args.quality), "-huffman", "optimal",
         "-f", "mjpeg", str(dst),
     ]

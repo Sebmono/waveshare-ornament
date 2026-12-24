@@ -21,8 +21,9 @@ struct Stats {
 // Allocates buffers and starts the decoder task. Call once, after the display is up.
 bool begin();
 
-// Starts playing `path` at `fps`. Any clip in progress is abandoned.
-void play(const char *path, uint8_t fps);
+// Starts playing `path` at `fps`, repeating it `loops` times back to back before it reports
+// Finished. Any clip in progress is abandoned.
+void play(const char *path, uint8_t fps, uint8_t loops);
 
 enum class Result {
   Idle,     // nothing was due yet
