@@ -4,8 +4,8 @@ Firmware and a converter script that turn a Waveshare ESP32-S3-Touch-AMOLED-1.43
 Christmas tree ornament. It loops short video clips from its microSD card on the round AMOLED
 screen. Tap the screen to skip to the next clip.
 
-**Status:** Phase 1 (offline playback) is written and running on the board. Phase 2 (refreshing
-the clips over Wi-Fi) is not started.
+**Status:** Phase 1 (offline playback) works on the board. Phase 2 (refreshing the clips over
+Wi-Fi) is not started.
 
 ## Hardware
 
@@ -162,24 +162,44 @@ Wi-Fi credentials will go in this file in Phase 2. Nothing secret belongs in the
 
 ## How playback works
 
-Two tasks share the work, one per CPU core:
+Three tasks share the work across the two CPU cores:
 
-- **Decoder (core 0)** reads the clip from the card, finds each JPEG, and decodes it into a
-  frame buffer in PSRAM.
+- **Reader (core 1)** reads the clip from the card and splits it into JPEG frames, a few frames
+  ahead of the decoder.
+- **Decoder (core 0)** decodes each JPEG into a frame buffer in PSRAM.
 - **Display (core 1)** pushes finished frames to the panel over QSPI, paced to the clip's frame
   rate.
 
-Because the stages overlap, the frame rate is set by the slower stage, not their sum. If a clip
-can't keep up with its frame rate, it plays slower. It never skips frames.
-
-Pushing a full frame to the panel takes about 34 ms, so the display alone caps playback near
-29 fps.
+Because the stages overlap, the frame rate is set by the slowest stage, not their sum. A clip
+always plays at real-time speed: when decoding can't keep up, the decoder drops frames, never
+more than three in a row.
 
 The serial log prints a timing line every five seconds:
 
 ```
-fps 15.0 of 15 | read 2.1 ms, decode 38.0 ms, push 33.5 ms | jpeg 26 KB | heap ..., psram ...
+fps 15.0 of 15, dropped 0 | read 6.6 ms, decode 49.3 ms, push 44.4 ms | jpeg 26 KB | heap ..., psram ...
 ```
+
+### Measured performance
+
+On the development unit, with 464x464 clips converted at the default settings (15 fps,
+`--quality 5`). The test clips are synthetic (ffmpeg test sources), not camera footage.
+
+| JPEG size per frame | Decode | Shown |
+| --- | --- | --- |
+| 18 KB | 37 ms | 15.0 fps, no drops |
+| 25 KB | 50 ms | 15.0 fps, no drops |
+| 104 KB (full-frame noise, a worst case) | 118 ms | 8.5 fps, real-time |
+
+Decode time is roughly 26 ms plus 0.9 ms per KB, so a clip holds 15 fps up to about 35 KB per
+frame. Heavier clips drop frames; a higher `--quality` number shrinks them.
+
+Other numbers:
+
+- A full-frame panel push takes 34 ms on its own and 41 to 45 ms while the decoder is running,
+  because both cores share the PSRAM bus.
+- The card reads at about 4 MB/s over 1-bit SDMMC.
+- A 466x466 clip decodes about 15% slower than a 464x464 one.
 
 ## Repository layout
 

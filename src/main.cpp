@@ -14,6 +14,7 @@ namespace {
 const uint32_t kStatsIntervalMs = 5000;
 const uint32_t kRemountIntervalMs = 2000;
 const uint32_t kBootScreenMs = 1500;
+const uint32_t kTouchPollMs = 25;
 // Static text on an AMOLED should be dim.
 const uint8_t kStatusBrightness = 90;
 // This many clips failing in a row means the card is gone or unreadable, not one bad file.
@@ -26,6 +27,8 @@ int consecutiveFailures = 0;
 bool playing = false;
 uint32_t lastStatsMs = 0;
 uint32_t lastMountAttemptMs = 0;
+uint32_t lastTouchPollMs = 0;
+bool cardMissingShown = false;
 
 void printCentered(Arduino_GFX *gfx, const char *text, int16_t y, uint8_t size) {
   gfx->setTextSize(size);
@@ -90,9 +93,14 @@ void nextClip() {
 // nothing to play yet.
 bool startPlayback() {
   if (!storage::mount()) {
-    showStatus("No SD card", "insert a card with /videos");
+    if (!cardMissingShown) {
+      cardMissingShown = true;
+      Serial.println("sd: no card, retrying every 2 s");
+      showStatus("No SD card", "insert a card with /videos");
+    }
     return false;
   }
+  cardMissingShown = false;
   String configError;
   settings = Config();
   if (!config::load(settings, configError)) {
@@ -101,10 +109,12 @@ bool startPlayback() {
 
   uint32_t scanStart = millis();
   size_t count = playlist.scan();
-  Serial.printf("sd: %llu MB card, %llu MB used, %u clips, scan took %lu ms\n",
-                storage::cardBytes() / (1024ULL * 1024ULL),
-                storage::usedBytes() / (1024ULL * 1024ULL), (unsigned)count,
-                (unsigned long)(millis() - scanStart));
+  uint32_t scanMs = millis() - scanStart;
+  // Free space is not reported here: FAT32 has to walk its whole allocation table to count it,
+  // which takes several seconds on a 32 GB card.
+  Serial.printf("sd: %llu MB card, %u clips, scan took %lu ms\n",
+                storage::cardBytes() / (1024ULL * 1024ULL), (unsigned)count,
+                (unsigned long)scanMs);
   if (count == 0) {
     showStatus("No clips", "put .mjpeg files in /videos");
     storage::unmount();
@@ -131,8 +141,9 @@ bool startPlayback() {
 void printStats() {
   player::Stats s = player::takeStats();
   Serial.printf(
-      "fps %.1f of %.0f | read %.1f ms, decode %.1f ms, push %.1f ms | jpeg %u KB | heap %u, psram %u\n",
-      s.fps, s.targetFps, s.readMs, s.decodeMs, s.pushMs, (unsigned)(s.frameBytes / 1024),
+      "fps %.1f of %.0f, dropped %u | read %.1f ms, decode %.1f ms, push %.1f ms | jpeg %u KB | heap %u, psram %u\n",
+      s.fps, s.targetFps, (unsigned)s.dropped, s.readMs, s.decodeMs, s.pushMs,
+      (unsigned)(s.frameBytes / 1024),
       (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
 
@@ -149,6 +160,8 @@ void setup() {
   Serial.printf("display: %s, id 0x%02X (pull-up) 0x%02X (pull-down)\n", display::driverName(),
                 display::idPullup(), display::idPulldown());
   Serial.printf("touch: ok=%d chip=0x%02X%02X\n", touchOk, t.chipHigh, t.chipLow);
+  Serial.printf("cpu: %u MHz, psram %u KB\n", (unsigned)getCpuFrequencyMhz(),
+                (unsigned)(ESP.getPsramSize() / 1024));
 
   if (!player::begin()) {
     Serial.println("player: out of memory");
@@ -194,9 +207,12 @@ void loop() {
     break;
   }
 
-  if (touch::tapped()) {
-    Serial.println("tap: skip");
-    nextClip();
+  if (millis() - lastTouchPollMs >= kTouchPollMs) {
+    lastTouchPollMs = millis();
+    if (touch::tapped()) {
+      Serial.println("tap: skip");
+      nextClip();
+    }
   }
 
   if (millis() - lastStatsMs > kStatsIntervalMs) {

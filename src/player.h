@@ -1,13 +1,15 @@
 #pragma once
 #include <Arduino.h>
 
-// MJPEG playback. A decoder task on core 0 reads and decodes frames into PSRAM; the caller's
-// task (the Arduino loop, core 1) pushes them to the panel. The two stages overlap, so the
-// frame rate is set by the slower stage rather than their sum.
+// MJPEG playback. A reader task splits the file into JPEG frames, a decoder task on core 0
+// decodes them into PSRAM, and the caller's task (the Arduino loop, core 1) pushes them to the
+// panel. The stages overlap, so the frame rate is set by the slowest one, not their sum.
+// A clip always plays at real-time speed: when decoding can't keep up, frames are dropped.
 namespace player {
 
 struct Stats {
   uint32_t frames;   // frames shown in the window
+  uint32_t dropped;  // frames skipped to hold real-time speed
   float fps;         // measured over the window
   float targetFps;   // of the current clip
   float readMs;      // average SD read per frame
