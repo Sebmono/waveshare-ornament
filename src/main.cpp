@@ -1,101 +1,139 @@
-// Bring-up build: identify the display and touch ICs, draw a test pattern, and time a
-// full-frame push. The MJPEG player replaces the loop once this is confirmed on the panel.
+// Video ornament: loops the MJPEG clips in /videos on the microSD card. Tap to skip a clip.
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
-#include <SD_MMC.h>
-#include <Wire.h>
 
+#include "config.h"
 #include "display.h"
 #include "pins.h"
+#include "player.h"
+#include "storage.h"
 #include "touch.h"
 
 namespace {
 
-bool displayOk = false;
-bool touchOk = false;
-bool sdOk = false;
-float pushMs = 0;
-String i2cFound;
+const uint32_t kStatsIntervalMs = 5000;
+const uint32_t kRemountIntervalMs = 2000;
+const uint32_t kBootScreenMs = 1500;
+// Static text on an AMOLED should be dim.
+const uint8_t kStatusBrightness = 90;
+// This many clips failing in a row means the card is gone or unreadable, not one bad file.
+const int kMaxConsecutiveFailures = 3;
 
-uint16_t be(uint16_t c) { return (c << 8) | (c >> 8); }
+Config settings;
+storage::Playlist playlist;
+size_t clipIndex = 0;
+int consecutiveFailures = 0;
+bool playing = false;
+uint32_t lastStatsMs = 0;
+uint32_t lastMountAttemptMs = 0;
 
-void drawTestPattern() {
-  Arduino_GFX *g = display::gfx();
-  const int cx = LCD_WIDTH / 2;
-  const int cy = LCD_HEIGHT / 2;
+void printCentered(Arduino_GFX *gfx, const char *text, int16_t y, uint8_t size) {
+  gfx->setTextSize(size);
+  int16_t x1, y1;
+  uint16_t w, h;
+  gfx->getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+  gfx->setCursor((LCD_WIDTH - (int16_t)w) / 2, y);
+  gfx->print(text);
+}
 
-  g->fillScreen(0x0000);
-  // Three-pixel ring on the outermost pixels. A wrong column offset clips it on one side.
+// A text screen with the ring from the bring-up test pattern, so a wrong panel offset shows.
+void showStatus(const char *headline, const char *detail) {
+  Arduino_GFX *gfx = display::gfx();
+  display::setBrightness(kStatusBrightness);
+  gfx->fillScreen(0x0000);
   for (int r = 230; r <= 232; r++) {
-    g->drawCircle(cx, cy, r, 0xFFFF);
+    gfx->drawCircle(LCD_WIDTH / 2, LCD_HEIGHT / 2, r, 0x8410);
   }
-  // Colour bars: red, green, blue, white, left to right.
-  const uint16_t bars[] = {0xF800, 0x07E0, 0x001F, 0xFFFF};
-  for (int i = 0; i < 4; i++) {
-    g->fillRect(113 + i * 60, 150, 60, 70, bars[i]);
-  }
-  g->setTextColor(0xFFFF);
-  g->setTextSize(3);
-  g->setCursor(125, 250);
-  g->printf("%s  0x%02X", display::driverName(), display::idPullup());
-  g->setTextSize(2);
-  g->setCursor(150, 300);
-  g->print("R  G  B  W  bars");
-  g->setCursor(180, 340);
-  g->print("tap = dot");
+  gfx->setTextColor(0xFFFF);
+  printCentered(gfx, headline, 190, 3);
+  gfx->setTextColor(0xBDF7);
+  printCentered(gfx, detail, 250, 2);
+  char chips[48];
+  snprintf(chips, sizeof(chips), "%s / touch %s", display::driverName(),
+           touch::ids().chipHigh == 0x64 ? "FT6146" : "FT3168");
+  gfx->setTextColor(0x7BEF);
+  printCentered(gfx, chips, 320, 2);
 }
 
-float timeFullFramePush() {
-  size_t bytes = (size_t)LCD_WIDTH * LCD_HEIGHT * 2;
-  uint16_t *frame = (uint16_t *)ps_malloc(bytes);
-  if (!frame) {
-    return -1;
+void startClip(size_t index) {
+  char path[300];
+  playlist.path(index, path, sizeof(path));
+  uint8_t fps = player::fpsFromName(playlist.name(index));
+  if (fps == 0) {
+    fps = settings.defaultFps;
   }
-  for (int y = 0; y < LCD_HEIGHT; y++) {
-    for (int x = 0; x < LCD_WIDTH; x++) {
-      uint16_t c = ((x * 31 / LCD_WIDTH) << 11) | ((y * 63 / LCD_HEIGHT) << 5) | 0x0008;
-      frame[y * LCD_WIDTH + x] = be(c);
+  Serial.printf("play [%u/%u] %s @ %u fps\n", (unsigned)(index + 1), (unsigned)playlist.size(),
+                playlist.name(index), fps);
+  player::play(path, fps);
+}
+
+void nextClip() {
+  if (playlist.size() == 0) {
+    return;
+  }
+  clipIndex++;
+  if (clipIndex >= playlist.size()) {
+    clipIndex = 0;
+    if (settings.shuffle && playlist.size() > 1) {
+      // Reshuffle each pass, without repeating the clip that just played.
+      char last[256];
+      strlcpy(last, playlist.name(playlist.size() - 1), sizeof(last));
+      do {
+        playlist.shuffle();
+      } while (strcmp(playlist.name(0), last) == 0);
     }
   }
-  const int runs = 10;
-  uint32_t start = micros();
-  for (int i = 0; i < runs; i++) {
-    display::pushFrame(frame);
-  }
-  float ms = (micros() - start) / 1000.0f / runs;
-  free(frame);
-  return ms;
+  startClip(clipIndex);
 }
 
-void scanI2c() {
-  i2cFound = "";
-  for (uint8_t addr = 0x08; addr < 0x78; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) {
-      char buf[8];
-      snprintf(buf, sizeof(buf), "0x%02X ", addr);
-      i2cFound += buf;
-    }
+// Mounts the card, loads the config, and starts the first clip. Returns false when there is
+// nothing to play yet.
+bool startPlayback() {
+  if (!storage::mount()) {
+    showStatus("No SD card", "insert a card with /videos");
+    return false;
   }
-}
+  String configError;
+  settings = Config();
+  if (!config::load(settings, configError)) {
+    Serial.println(configError);
+  }
 
-void report() {
-  touch::Ids t = touch::ids();
-  Serial.println("---- ornament bring-up ----");
-  Serial.printf("display: ok=%d driver=%s id(pullup)=0x%02X id(pulldown)=0x%02X\n", displayOk,
-                display::driverName(), display::idPullup(), display::idPulldown());
-  Serial.printf("touch: ok=%d chip=0x%02X%02X fw=0x%02X vendor=0x%02X\n", touchOk, t.chipHigh,
-                t.chipLow, t.firmware, t.vendor);
-  Serial.printf("i2c: %s\n", i2cFound.c_str());
-  Serial.printf("psram: %u bytes free of %u\n", (unsigned)ESP.getFreePsram(),
-                (unsigned)ESP.getPsramSize());
-  Serial.printf("full-frame push: %.1f ms (%.1f fps ceiling)\n", pushMs,
-                pushMs > 0 ? 1000.0f / pushMs : 0.0f);
-  if (sdOk) {
-    Serial.printf("sd: mounted, %llu MB card\n", SD_MMC.cardSize() / (1024ULL * 1024ULL));
+  uint32_t scanStart = millis();
+  size_t count = playlist.scan();
+  Serial.printf("sd: %llu MB card, %llu MB used, %u clips, scan took %lu ms\n",
+                storage::cardBytes() / (1024ULL * 1024ULL),
+                storage::usedBytes() / (1024ULL * 1024ULL), (unsigned)count,
+                (unsigned long)(millis() - scanStart));
+  if (count == 0) {
+    showStatus("No clips", "put .mjpeg files in /videos");
+    storage::unmount();
+    return false;
+  }
+  if (settings.shuffle) {
+    playlist.shuffle();
   } else {
-    Serial.println("sd: not mounted");
+    playlist.sortByName();
   }
+
+  char detail[40];
+  snprintf(detail, sizeof(detail), "%u clip%s", (unsigned)count, count == 1 ? "" : "s");
+  showStatus("Ornament", detail);
+  delay(kBootScreenMs);
+
+  display::setBrightness(settings.brightness);
+  clipIndex = 0;
+  consecutiveFailures = 0;
+  startClip(clipIndex);
+  return true;
+}
+
+void printStats() {
+  player::Stats s = player::takeStats();
+  Serial.printf(
+      "fps %.1f of %.0f | read %.1f ms, decode %.1f ms, push %.1f ms | jpeg %u KB | heap %u, psram %u\n",
+      s.fps, s.targetFps, s.readMs, s.decodeMs, s.pushMs, (unsigned)(s.frameBytes / 1024),
+      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
 
 } // namespace
@@ -103,31 +141,66 @@ void report() {
 void setup() {
   Serial.begin(115200);
 
-  displayOk = display::begin();
-  touchOk = touch::begin();
-  scanI2c();
-
-  pinMode(PIN_SD_D3, INPUT_PULLUP);
-  SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0);
-  // 1-bit bus, and never format on a failed mount.
-  sdOk = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_HIGHSPEED);
-
-  if (displayOk) {
-    pushMs = timeFullFramePush();
-    drawTestPattern();
+  if (!display::begin()) {
+    Serial.println("display: init failed");
   }
+  bool touchOk = touch::begin();
+  touch::Ids t = touch::ids();
+  Serial.printf("display: %s, id 0x%02X (pull-up) 0x%02X (pull-down)\n", display::driverName(),
+                display::idPullup(), display::idPulldown());
+  Serial.printf("touch: ok=%d chip=0x%02X%02X\n", touchOk, t.chipHigh, t.chipLow);
+
+  if (!player::begin()) {
+    Serial.println("player: out of memory");
+    showStatus("Out of memory", "player buffers");
+    return;
+  }
+  playing = startPlayback();
+  lastMountAttemptMs = millis();
+  lastStatsMs = millis();
 }
 
 void loop() {
-  static uint32_t lastReport = 0;
-  if (millis() - lastReport > 3000) {
-    lastReport = millis();
-    report();
+  if (!playing) {
+    if (millis() - lastMountAttemptMs > kRemountIntervalMs) {
+      lastMountAttemptMs = millis();
+      playing = startPlayback();
+    }
+    delay(20);
+    return;
   }
-  uint16_t x, y;
-  if (displayOk && touch::read(&x, &y)) {
-    display::gfx()->fillCircle(x, y, 6, 0xFFE0);
-    Serial.printf("touch %u,%u\n", x, y);
+
+  switch (player::service()) {
+  case player::Result::Shown:
+    consecutiveFailures = 0;
+    break;
+  case player::Result::Finished:
+    nextClip();
+    break;
+  case player::Result::Failed:
+    Serial.printf("clip failed: %s\n", playlist.name(clipIndex));
+    if (++consecutiveFailures >= kMaxConsecutiveFailures) {
+      Serial.println("sd: too many failures, remounting");
+      storage::unmount();
+      playing = false;
+      lastMountAttemptMs = millis();
+      showStatus("SD card error", "retrying");
+      return;
+    }
+    nextClip();
+    break;
+  case player::Result::Idle:
+    delay(1);
+    break;
   }
-  delay(15);
+
+  if (touch::tapped()) {
+    Serial.println("tap: skip");
+    nextClip();
+  }
+
+  if (millis() - lastStatsMs > kStatsIntervalMs) {
+    lastStatsMs = millis();
+    printStats();
+  }
 }
