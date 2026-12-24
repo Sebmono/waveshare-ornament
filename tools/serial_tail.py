@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Print what the board writes to its USB serial port for a few seconds, then exit.
+
+Usage: serial_tail.py [port] [seconds]
+
+Uses only the standard library, and does not touch DTR/RTS, so it does not reset the board.
+"""
+import os
+import select
+import sys
+import termios
+import time
+
+port = sys.argv[1] if len(sys.argv) > 1 else "/dev/cu.usbmodem2101"
+seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 6.0
+
+fd = os.open(port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+attrs = termios.tcgetattr(fd)
+attrs[0] = 0  # iflag: raw input
+attrs[1] = 0  # oflag
+attrs[3] = 0  # lflag: no echo, no canonical mode
+attrs[2] |= termios.CLOCAL | termios.CREAD
+attrs[2] &= ~termios.HUPCL
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+deadline = time.time() + seconds
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if ready:
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        if data:
+            sys.stdout.write(data.decode("utf-8", "replace"))
+            sys.stdout.flush()
+os.close(fd)
