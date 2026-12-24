@@ -5,6 +5,7 @@
 namespace {
 
 bool present = false;
+touch::Ids cachedIds = {};
 bool wasDown = false;
 uint32_t lastTapMs = 0;
 
@@ -39,6 +40,13 @@ bool begin() {
   Wire.write(0x00); // device mode register
   Wire.write(0x00); // normal operating mode
   present = (Wire.endTransmission() == 0);
+  if (present) {
+    // Read once. The controller can ignore the bus while it dozes between touches.
+    cachedIds.chipHigh = readReg(0xA3);
+    cachedIds.chipLow = readReg(0x9F);
+    cachedIds.firmware = readReg(0xA6);
+    cachedIds.vendor = readReg(0xA8);
+  }
   return present;
 }
 
@@ -74,15 +82,6 @@ bool tapped() {
   return false;
 }
 
-Ids ids() {
-  Ids out = {};
-  if (present) {
-    out.chipHigh = readReg(0xA3);
-    out.chipLow = readReg(0x9F);
-    out.firmware = readReg(0xA6);
-    out.vendor = readReg(0xA8);
-  }
-  return out;
-}
+Ids ids() { return cachedIds; }
 
 } // namespace touch
