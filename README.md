@@ -5,7 +5,8 @@ Christmas tree ornament. It loops short video clips from its microSD card on the
 screen. Tap the screen to skip to the next clip.
 
 **Status:** Phase 1 (offline playback) works on the board. Phase 2 (refreshing the clips over
-Wi-Fi) is not started.
+Wi-Fi) is written; the Mac side is tested locally, and the device sync has not yet run against
+a real network.
 
 ## Hardware
 
@@ -127,8 +128,10 @@ dot_clean -m /Volumes/<CARD>
 `dot_clean` removes the `._name` companion files macOS writes on FAT volumes. The firmware
 ignores them anyway.
 
-HDR phone video (HLG or Dolby Vision) is converted without tone mapping unless your ffmpeg has
-the `zscale` filter. Homebrew's ffmpeg does not, so HDR clips may look a little flat.
+HDR phone video is tone-mapped when your ffmpeg has the `zscale` filter. Homebrew's ffmpeg
+does not, so the script falls back: HLG video (most Android and iPhone HDR) keeps its tone
+curve and gets its wide colors converted to BT.709, which looks right. PQ video (HDR10) is
+converted as is and may look flat.
 
 ## SD card layout
 
@@ -156,9 +159,127 @@ The frame rate comes from the `.NNfps.` tag in the file name. A clip without one
 | `brightness` | 200 | Panel brightness, 0 to 255. |
 | `default_fps` | 15 | Frame rate for clips with no `.NNfps.` tag. |
 | `shuffle` | true | Random order, reshuffled every pass. `false` plays in file-name order. |
+| `loops_per_clip` | 10 | Times each clip repeats, back to back, before the next clip. |
+| `wifi` | none | List of `{"ssid", "password"}` networks, tried in order. 2.4 GHz only. |
+| `sync.manifest_url` | none | Where to fetch `manifest.json`. Empty turns sync off. |
+| `sync.interval_minutes` | 60 | How often to check the manifest. |
+| `sync.max_storage_gb` | 24 | Clips past this total are left off the card. |
 
-Wi-Fi credentials will go in this file in Phase 2. Nothing secret belongs in the repo:
+Wi-Fi passwords live only in this file on the card. Nothing secret belongs in the repo:
 `config.json` and `.env` are in `.gitignore`.
+
+### Changing settings over USB
+
+The SD slot is hard to reach with the case on, so the firmware has a small command line on the
+USB serial port. Open it with `pio device monitor` and type `help`.
+
+| Command | What it does |
+| --- | --- |
+| `status` | Wi-Fi, sync, and playback state |
+| `wifi` | Add a network. It asks for the name, then the password (echoed as stars). |
+| `wifi list` / `wifi forget <name>` | Show or remove saved networks |
+| `set <key> <value>` | Change a setting, e.g. `set brightness 120` or `set sync.manifest_url http://my-mac.local:8765/manifest.json` |
+| `config` | Print `config.json` with passwords hidden |
+| `sync` | Sync now |
+| `reboot` | Restart |
+
+Changes are written to `config.json` on the card and take effect right away.
+
+## Wi-Fi sync (Phase 2)
+
+The ornament keeps `/videos` in step with a manifest served by a computer on the same network.
+
+```
+phone --share/upload--> Mac inbox --convert--> site/videos + manifest.json --Wi-Fi--> ornament
+```
+
+### On the Mac
+
+`tools/ornamentd.py` does three jobs:
+
+1. **Publishes.** It watches an inbox folder of ordinary videos, converts each one with the
+   same code as `convert.py`, and writes `manifest.json` listing every clip's name, size, and
+   SHA-256. Removing a video from the inbox removes its clip from the manifest.
+2. **Serves the ornament.** A read-only HTTP server on port 8765, on all interfaces, offers
+   `manifest.json` and `videos/`.
+3. **Serves your phone.** A second server on port 8766, bound to localhost only, is a small
+   web app: an upload page, an Android share target, and a list of videos with remove buttons.
+   It is meant to sit behind `tailscale serve`, so only your own devices can reach it.
+
+```bash
+tools/ornamentd.py
+```
+
+By default everything lives in `~/Ornament`:
+
+```
+~/Ornament/inbox/              source videos; add and remove them here
+~/Ornament/site/videos/        converted clips
+~/Ornament/site/manifest.json
+```
+
+Settings come from the environment or a `.env` file in the repo root. See
+[.env.example](.env.example). `tools/ornamentd.py --once` converts and writes the manifest
+without starting the servers.
+
+The manifest looks like this:
+
+```json
+{
+  "version": 1,
+  "generated": "2026-12-24T18:00:00Z",
+  "clips": [
+    {"name": "beach.15fps.mjpeg", "size": 4630905, "sha256": "c82632e5..."}
+  ]
+}
+```
+
+The LAN server has no authentication. Anyone on the same network can fetch the clips, but
+nobody on it can add or remove them.
+
+### On the ornament
+
+Add a network and point it at the Mac:
+
+```
+wifi
+set sync.manifest_url http://<your-mac-name>.local:8765/manifest.json
+```
+
+Using the Mac's `.local` name keeps the address valid when the Mac's IP changes or you move
+both to another network. `scutil --get LocalHostName` prints the name.
+
+The sync task then runs 15 seconds after boot and every `sync.interval_minutes` after that
+(every 5 minutes while it is failing). Each pass:
+
+1. Joins the first saved Wi-Fi network that is in range.
+2. Fetches the manifest. A manifest that lists no clips is treated as a mistake and ignored, so
+   an empty inbox can't wipe the card.
+3. Downloads each clip the card lacks to `/sync/<name>.part`, checks its size and SHA-256, and
+   renames it to `/sync/<name>`. A failed or partial download is deleted and retried next pass.
+4. Lists clips in `/videos` that the manifest no longer has. If any download failed, nothing
+   is deleted that pass.
+
+The sync task never touches `/videos`. Between clips, when no clip file is open, the play loop
+moves finished downloads from `/sync` into `/videos`, deletes the listed clips, and rescans.
+After a power cut, leftover `.part` files are removed at boot and finished downloads are
+moved in.
+
+With a manifest configured, it is the source of truth: clips copied onto the card by hand that
+are not in the manifest get deleted.
+
+### Sharing from an Android phone
+
+Not yet tested end to end.
+
+1. On the Mac, put the app server on your tailnet over HTTPS:
+   `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8766`.
+   If HTTPS certificates are off for your tailnet, the command prints a link to turn them on.
+2. On the phone, with Tailscale connected, open `https://<mac-name>.<tailnet>.ts.net` in Chrome
+   and choose "Install app" from the menu.
+3. "Ornament" now appears in the share sheet. Share videos to it from your photos app.
+
+The Mac has to be awake for a share to go through.
 
 ## How playback works
 
@@ -211,7 +332,10 @@ src/touch.*           FocalTech touch
 src/storage.*         SD mount and the clip list
 src/config.*          /config.json
 src/player.*          MJPEG reader, decoder task, frame pacing
+src/clipsync.*        Wi-Fi manifest sync
+src/console.*         USB serial commands
 src/main.cpp          startup and the play loop
 tools/convert.py      video to MJPEG converter
+tools/ornamentd.py    Mac side of the sync: publisher, LAN server, phone web app
 tools/serial_tail.py  print the serial log for a few seconds
 ```
