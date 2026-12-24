@@ -11,5 +11,6 @@ void poll();
 // Implemented by the application.
 void onConfigChanged(); // config.json was rewritten; reload it
 void printAppStatus();  // clip count and what is playing
+void remountCard();     // unmount the card and mount it again
 
 } // namespace console

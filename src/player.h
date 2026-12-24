@@ -25,6 +25,9 @@ bool begin();
 // Finished. Any clip in progress is abandoned.
 void play(const char *path, uint8_t fps, uint8_t loops);
 
+// Abandons the current clip and closes its file.
+void stop();
+
 enum class Result {
   Idle,     // nothing was due yet
   Shown,    // a frame was pushed

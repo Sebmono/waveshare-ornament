@@ -143,8 +143,9 @@ FAT32, any size.
 /videos/tree.15fps.mjpeg
 ```
 
-The firmware never formats the card. If it can't mount the card or finds no clips, it shows a
-message and retries every two seconds, so you can insert the card with the power on.
+The firmware never formats the card. If it can't mount the card, it shows "No SD card", retries
+every two seconds, and restarts itself every 30 seconds, so a card inserted with the power on
+is picked up. If it ever stays on "No SD card" with a card in, unplug it and plug it back in.
 
 The frame rate comes from the `.NNfps.` tag in the file name. A clip without one plays at
 `default_fps`.
@@ -181,6 +182,7 @@ USB serial port. Open it with `pio device monitor` and type `help`.
 | `set <key> <value>` | Change a setting, e.g. `set brightness 120` or `set sync.manifest_url http://my-mac.local:8765/manifest.json` |
 | `config` | Print `config.json` with passwords hidden |
 | `sync` | Sync now |
+| `remount` | Unmount the SD card and mount it again |
 | `reboot` | Restart |
 
 Changes are written to `config.json` on the card and take effect right away.

@@ -18,6 +18,10 @@ const uint32_t kStatsIntervalMs = 5000;
 const uint32_t kRetryIntervalMs = 2000;
 const uint32_t kBootScreenMs = 1500;
 const uint32_t kTouchPollMs = 25;
+// A card pushed in with the power on sometimes will not initialise until the chip restarts
+// (seen once on the development unit). With no card there is nothing to play anyway, so the
+// firmware restarts itself this often while it has none.
+const uint32_t kNoCardRestartMs = 30000;
 // Static text on an AMOLED should be dim.
 const uint8_t kStatusBrightness = 90;
 // This many clips failing in a row means the card is gone or unreadable, not one bad file.
@@ -37,6 +41,7 @@ int consecutiveFailures = 0;
 bool statsEnabled = true;
 uint32_t lastStatsMs = 0;
 uint32_t lastRetryMs = 0;
+uint32_t noCardSinceMs = 0;
 uint32_t lastTouchPollMs = 0;
 State shownStatus = State::Playing; // which waiting screen is up, to avoid redrawing it
 
@@ -137,6 +142,9 @@ void nextClip() {
 }
 
 void enter(State next) {
+  if (next == State::NoCard && state != State::NoCard) {
+    noCardSinceMs = millis();
+  }
   state = next;
   lastRetryMs = millis();
   if (next == shownStatus) {
@@ -198,6 +206,13 @@ void printAppStatus() {
                 touch::ids().chipHigh == 0x64 ? "FT6146" : "FT3168");
 }
 
+void remountCard() {
+  Serial.println("sd: remounting");
+  player::stop();
+  storage::unmount();
+  enter(State::NoCard);
+}
+
 } // namespace console
 
 void setup() {
@@ -231,6 +246,11 @@ void loop() {
   console::poll();
 
   if (state == State::NoCard) {
+    if (millis() - noCardSinceMs > kNoCardRestartMs) {
+      Serial.println("sd: still no card, restarting");
+      Serial.flush();
+      ESP.restart();
+    }
     if (millis() - lastRetryMs > kRetryIntervalMs) {
       bringUp(true);
     }

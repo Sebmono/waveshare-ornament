@@ -35,6 +35,7 @@ void help() {
   Serial.println("                      sync.manifest_url, sync.interval_minutes, sync.max_storage_gb");
   Serial.println("  config              print config.json (passwords hidden)");
   Serial.println("  sync                sync with the manifest now");
+  Serial.println("  remount             unmount the SD card and mount it again");
   Serial.println("  reboot              restart the ornament");
 }
 
@@ -202,6 +203,8 @@ void runCommand(String text) {
   } else if (verb == "sync") {
     Serial.println("sync requested");
     clipsync::requestNow();
+  } else if (verb == "remount") {
+    console::remountCard();
   } else if (verb == "reboot") {
     Serial.println("rebooting");
     Serial.flush();

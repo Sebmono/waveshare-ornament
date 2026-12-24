@@ -498,6 +498,27 @@ void play(const char *path, uint8_t fps, uint8_t loops) {
   xTaskNotifyGive(readerHandle);
 }
 
+void stop() {
+  // An empty path fails to open, which makes the reader close its file and go idle.
+  play("", 1, 1);
+  uint32_t start = millis();
+  Frame frame;
+  while (millis() - start < 500) {
+    if (xQueueReceive(frameQueue, &frame, pdMS_TO_TICKS(20)) == pdTRUE) {
+      bool done = frame.endOfClip && current(frame.generation);
+      if (frame.pixels) {
+        xQueueSend(frameFreeQueue, &frame.pixels, 0);
+      }
+      if (done) {
+        break;
+      }
+    }
+  }
+  if (havePending) {
+    releasePending();
+  }
+}
+
 Result service() {
   if (!havePending) {
     if (xQueueReceive(frameQueue, &pending, 0) != pdTRUE) {
